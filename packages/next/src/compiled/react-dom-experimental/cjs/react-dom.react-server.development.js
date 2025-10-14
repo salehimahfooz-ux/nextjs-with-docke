@@ -336,5 +336,5 @@
             }))
           : Internals.d.m(href));
     };
-    exports.version = "19.2.0-experimental-5e0c951b-20250916";
+    exports.version = "19.3.0-experimental-56e84692-20251014";
   })();
