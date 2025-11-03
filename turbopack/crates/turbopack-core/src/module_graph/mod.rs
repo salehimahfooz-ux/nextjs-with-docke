@@ -176,7 +176,7 @@ impl GraphEntries {
     }
 }
 
-#[turbo_tasks::value(cell = "new", eq = "manual", into = "new")]
+#[turbo_tasks::value(cell = "new", eq = "manual")]
 #[derive(Clone, Default)]
 pub struct SingleModuleGraph {
     pub graph: TracedDiGraph<SingleModuleGraphNode, RefData>,
@@ -440,6 +440,58 @@ impl SingleModuleGraph {
             // weight.emit_issues();
             visitor(weight);
         }
+        Ok(())
+    }
+
+    /// Traverses all reachable nodes once
+    pub fn traverse_nodes_from_entries<'a, S>(
+        &'a self,
+        entries: impl IntoIterator<Item = ResolvedVc<Box<dyn Module>>>,
+        state: &mut S,
+        visit_preorder: impl Fn(&'a SingleModuleGraphModuleNode, &mut S) -> Result<GraphTraversalAction>,
+        mut visit_postorder: impl FnMut(&'a SingleModuleGraphModuleNode, &mut S) -> Result<()>,
+    ) -> Result<()> {
+        let graph = &self.graph;
+        let entries = entries.into_iter().map(|e| self.get_module(e).unwrap());
+
+        enum Pass {
+            Visit,
+            ExpandAndVisit,
+        }
+
+        let mut stack: Vec<(Pass, NodeIndex)> =
+            entries.map(|e| (Pass::ExpandAndVisit, e)).collect();
+        let mut expanded = FxHashSet::default();
+        while let Some((pass, current)) = stack.pop() {
+            match pass {
+                Pass::Visit => {
+                    if let SingleModuleGraphNode::Module(current_node) =
+                        graph.node_weight(current).unwrap()
+                    {
+                        visit_postorder(current_node, state)?;
+                    }
+                }
+                Pass::ExpandAndVisit => {
+                    if expanded.insert(current)
+                        && let SingleModuleGraphNode::Module(current_node) =
+                            graph.node_weight(current).unwrap()
+                    {
+                        let action = visit_preorder(current_node, state)?;
+                        if action == GraphTraversalAction::Exclude {
+                            continue;
+                        }
+                        stack.push((Pass::Visit, current));
+                        if action == GraphTraversalAction::Continue {
+                            stack.extend(
+                                iter_neighbors_rev(graph, current)
+                                    .map(|(_, child)| (Pass::ExpandAndVisit, child)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -1093,7 +1145,7 @@ impl ModuleGraph {
         async move {
             let result_op = compute_async_module_info(self.to_resolved().await?);
             let result_vc = result_op.resolve_strongly_consistent().await?;
-            let _issues = result_op.take_collectibles::<Box<dyn Issue>>();
+            result_op.drop_collectibles::<Box<dyn Issue>>();
             anyhow::Ok(*result_vc)
         }
         .instrument(tracing::info_span!("compute async module info"))
@@ -1189,7 +1241,6 @@ macro_rules! get_node_idx {
         }
     }};
 }
-pub(crate) use get_node_idx;
 
 impl ModuleGraph {
     pub async fn read_graphs(self: Vc<ModuleGraph>) -> Result<ModuleGraphRef> {

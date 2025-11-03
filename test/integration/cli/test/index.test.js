@@ -15,6 +15,7 @@ import path, { join } from 'path'
 import pkg from 'next/package'
 import http from 'http'
 import stripAnsi from 'strip-ansi'
+import { rmSync } from 'fs'
 
 const dirBasic = join(__dirname, '../basic')
 const dirDuplicateSass = join(__dirname, '../duplicate-sass')
@@ -561,11 +562,116 @@ describe('CLI Usage', () => {
       )
       try {
         await check(() => output, new RegExp(`http://localhost:${port}`))
+        await check(() => output, /- Debugger port:\s+\d+/)
         await check(() => errOutput, /Debugger listening on/)
         expect(errOutput).not.toContain('address already in use')
-        expect(output).toContain(
-          'the --inspect option was detected, the Next.js router server should be inspected at'
-        )
+      } finally {
+        await killApp(app)
+      }
+    })
+
+    test('--inspect', async () => {
+      const port = await findPort()
+      let output = ''
+      let errOutput = ''
+      const app = await runNextCommandDev(
+        [dirBasic, '--port', port, '--inspect'],
+        undefined,
+        {
+          onStdout(msg) {
+            output += stripAnsi(msg)
+          },
+          onStderr(msg) {
+            errOutput += stripAnsi(msg)
+          },
+        }
+      )
+      try {
+        await check(() => output, new RegExp(`http://localhost:${port}`))
+        await check(() => output, /- Debugger port:\s+9229/)
+        await check(() => errOutput, /Debugger listening on/)
+        expect(errOutput).not.toContain('address already in use')
+      } finally {
+        await killApp(app)
+      }
+    })
+
+    test('--inspect 0', async () => {
+      const port = await findPort()
+      let output = ''
+      let errOutput = ''
+      const app = await runNextCommandDev(
+        [dirBasic, '--port', port, '--inspect', '0'],
+        undefined,
+        {
+          onStdout(msg) {
+            output += stripAnsi(msg)
+          },
+          onStderr(msg) {
+            errOutput += stripAnsi(msg)
+          },
+        }
+      )
+      try {
+        await check(() => output, new RegExp(`http://localhost:${port}`))
+        await check(() => output, /- Debugger port:\s+\d+/)
+        await check(() => errOutput, /Debugger listening on/)
+        expect(errOutput).not.toContain('address already in use')
+      } finally {
+        await killApp(app)
+      }
+    })
+
+    test('--inspect [port]', async () => {
+      const port = await findPort()
+      let output = ''
+      let errOutput = ''
+      const app = await runNextCommandDev(
+        [dirBasic, '--port', port, '--inspect', '9230'],
+        undefined,
+        {
+          onStdout(msg) {
+            output += stripAnsi(msg)
+          },
+          onStderr(msg) {
+            errOutput += stripAnsi(msg)
+          },
+        }
+      )
+      try {
+        await check(() => output, new RegExp(`http://localhost:${port}`))
+        await check(() => output, /- Debugger port:\s+9230/)
+        await check(() => errOutput, /Debugger listening on/)
+        expect(errOutput).not.toContain('address already in use')
+      } finally {
+        await killApp(app)
+      }
+    })
+
+    test("NODE_OPTIONS='--inspect=:0'", async () => {
+      const port = await findPort()
+      let output = ''
+      let errOutput = ''
+      const app = await runNextCommandDev(
+        [dirBasic, '--port', port],
+        undefined,
+        {
+          onStdout(msg) {
+            output += stripAnsi(msg)
+          },
+          onStderr(msg) {
+            errOutput += stripAnsi(msg)
+          },
+          env: { NODE_OPTIONS: '--inspect=:0' },
+        }
+      )
+      try {
+        await check(() => output, new RegExp(`http://localhost:${port}`))
+        await check(() => output, /- Debugger port:\s+\d+/)
+        await check(() => errOutput, /Debugger listening on/)
+        expect(errOutput).not.toContain('address already in use')
+        expect(errOutput).toContain('Debugger listening on')
+        console.log(output)
       } finally {
         await killApp(app)
       }
@@ -743,6 +849,13 @@ describe('CLI Usage', () => {
     })
 
     itCI('--experimental-https', async () => {
+      // set by runNextCommandDev
+      const nextDir = path.dirname(require.resolve('next/package'))
+      // hardcoded by Next.js relative to cwd of Next.js
+      const certDir = path.resolve(nextDir, 'certificates')
+      try {
+        rmSync(certDir, { recursive: true, force: true })
+      } catch {}
       // only runs on CI as it requires administrator privileges
       const port = await findPort()
       let output = ''
