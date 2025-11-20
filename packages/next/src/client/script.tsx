@@ -260,14 +260,14 @@ function Script(props: ScriptProps): JSX.Element | null {
   useEffect(() => {
     if (!hasLoadScriptEffectCalled.current) {
       if (strategy === 'afterInteractive') {
-        loadScript(props)
+        loadScript({ ...props, nonce })
       } else if (strategy === 'lazyOnload') {
-        loadLazyScript(props)
+        loadLazyScript({ ...props, nonce })
       }
 
       hasLoadScriptEffectCalled.current = true
     }
-  }, [props, strategy])
+  }, [props, strategy, nonce])
 
   if (strategy === 'beforeInteractive' || strategy === 'worker') {
     if (updateScripts) {
