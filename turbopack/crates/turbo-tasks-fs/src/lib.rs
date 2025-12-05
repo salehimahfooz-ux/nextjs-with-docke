@@ -44,6 +44,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use auto_hash_map::{AutoMap, AutoSet};
+use bincode::{Decode, Encode};
 use bitflags::bitflags;
 use dunce::simplified;
 use indexmap::IndexSet;
@@ -193,21 +194,36 @@ where
     }
 }
 
-fn create_semaphore() -> tokio::sync::Semaphore {
+fn number_env_var(name: &'static str) -> Option<usize> {
+    env::var(name)
+        .ok()
+        .filter(|val| !val.is_empty())
+        .map(|val| match val.parse() {
+            Ok(n) => n,
+            Err(err) => panic!("{name} must be a valid integer: {err}"),
+        })
+        .filter(|val| *val != 0)
+}
+
+fn create_read_semaphore() -> tokio::sync::Semaphore {
     // the semaphore isn't serialized, and we assume the environment variable doesn't change during
     // runtime, so it's okay to access it in this untracked way.
-    static NEXT_TURBOPACK_IO_CONCURRENCY: LazyLock<usize> = LazyLock::new(|| {
-        env::var("NEXT_TURBOPACK_IO_CONCURRENCY")
-            .ok()
-            .filter(|val| !val.is_empty())
-            .map(|val| {
-                val.parse()
-                    .expect("NEXT_TURBOPACK_IO_CONCURRENCY must be a valid integer")
-            })
-            .filter(|val| *val != 0)
-            .unwrap_or(256)
+    static TURBO_ENGINE_READ_CONCURRENCY: LazyLock<usize> =
+        LazyLock::new(|| number_env_var("TURBO_ENGINE_READ_CONCURRENCY").unwrap_or(64));
+    tokio::sync::Semaphore::new(*TURBO_ENGINE_READ_CONCURRENCY)
+}
+
+fn create_write_semaphore() -> tokio::sync::Semaphore {
+    // the semaphore isn't serialized, and we assume the environment variable doesn't change during
+    // runtime, so it's okay to access it in this untracked way.
+    static TURBO_ENGINE_WRITE_CONCURRENCY: LazyLock<usize> = LazyLock::new(|| {
+        number_env_var("TURBO_ENGINE_WRITE_CONCURRENCY").unwrap_or(
+            // We write a lot of smallish files where high concurrency will cause metadata
+            // thrashing. So 4 threads is a safe cross platform suitable value.
+            4,
+        )
     });
-    tokio::sync::Semaphore::new(*NEXT_TURBOPACK_IO_CONCURRENCY)
+    tokio::sync::Semaphore::new(*TURBO_ENGINE_WRITE_CONCURRENCY)
 }
 
 #[turbo_tasks::value_trait]
@@ -237,28 +253,38 @@ struct DiskFileSystemApplyContext {
     created_directories: FxHashSet<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize, TraceRawVcs, ValueDebugFormat, NonLocalValue)]
+#[derive(Serialize, Deserialize, TraceRawVcs, ValueDebugFormat, NonLocalValue, Encode, Decode)]
 struct DiskFileSystemInner {
     pub name: RcStr,
     pub root: RcStr,
     #[turbo_tasks(debug_ignore, trace_ignore)]
     #[serde(skip)]
+    #[bincode(skip)]
     mutex_map: MutexMap<PathBuf>,
     #[turbo_tasks(debug_ignore, trace_ignore)]
     #[serde(skip)]
+    #[bincode(skip)]
     invalidator_map: InvalidatorMap,
     #[turbo_tasks(debug_ignore, trace_ignore)]
     #[serde(skip)]
+    #[bincode(skip)]
     dir_invalidator_map: InvalidatorMap,
     /// Lock that makes invalidation atomic. It will keep a write lock during
     /// watcher invalidation and a read lock during other operations.
     #[turbo_tasks(debug_ignore, trace_ignore)]
     #[serde(skip)]
+    #[bincode(skip)]
     invalidation_lock: RwLock<()>,
     /// Semaphore to limit the maximum number of concurrent file operations.
     #[turbo_tasks(debug_ignore, trace_ignore)]
-    #[serde(skip, default = "create_semaphore")]
-    semaphore: tokio::sync::Semaphore,
+    #[serde(skip, default = "create_read_semaphore")]
+    #[bincode(skip, default = "create_read_semaphore")]
+    read_semaphore: tokio::sync::Semaphore,
+    /// Semaphore to limit the maximum number of concurrent file operations.
+    #[turbo_tasks(debug_ignore, trace_ignore)]
+    #[serde(skip, default = "create_write_semaphore")]
+    #[bincode(skip, default = "create_write_semaphore")]
+    write_semaphore: tokio::sync::Semaphore,
 
     #[turbo_tasks(debug_ignore, trace_ignore)]
     watcher: DiskWatcher,
@@ -427,7 +453,7 @@ impl DiskFileSystemInner {
 
             std::fs::create_dir_all(path)
         })
-        .concurrency_limited(&self.semaphore)
+        .concurrency_limited(&self.write_semaphore)
         .await?;
 
         self.watcher
@@ -444,7 +470,7 @@ impl DiskFileSystemInner {
         if !already_created {
             let func = |p: &Path| std::fs::create_dir_all(p);
             retry_blocking(directory.to_path_buf(), func)
-                .concurrency_limited(&self.semaphore)
+                .concurrency_limited(&self.write_semaphore)
                 .instrument(tracing::info_span!(
                     "create directory",
                     name = display(directory.display())
@@ -624,7 +650,8 @@ impl DiskFileSystem {
                 invalidation_lock: Default::default(),
                 invalidator_map: InvalidatorMap::new(),
                 dir_invalidator_map: InvalidatorMap::new(),
-                semaphore: create_semaphore(),
+                read_semaphore: create_read_semaphore(),
+                write_semaphore: create_write_semaphore(),
                 watcher: DiskWatcher::new(),
                 denied_path,
             }),
@@ -656,7 +683,7 @@ impl FileSystem for DiskFileSystem {
 
         let _lock = self.inner.lock_path(&full_path).await;
         let content = match retry_blocking(full_path.clone(), |path: &Path| File::from_path(path))
-            .concurrency_limited(&self.inner.semaphore)
+            .concurrency_limited(&self.inner.read_semaphore)
             .instrument(tracing::info_span!(
                 "read file",
                 name = display(full_path.display())
@@ -693,7 +720,7 @@ impl FileSystem for DiskFileSystem {
                 tracing::info_span!("read directory", name = display(path.display())).entered();
             std::fs::read_dir(path)
         })
-        .concurrency_limited(&self.inner.semaphore)
+        .concurrency_limited(&self.inner.read_semaphore)
         .await
         {
             Ok(dir) => dir,
@@ -782,7 +809,7 @@ impl FileSystem for DiskFileSystem {
         let _lock = self.inner.lock_path(&full_path).await;
         let link_path =
             match retry_blocking(full_path.clone(), |path: &Path| std::fs::read_link(path))
-                .concurrency_limited(&self.inner.semaphore)
+                .concurrency_limited(&self.inner.read_semaphore)
                 .instrument(tracing::info_span!(
                     "read symlink",
                     name = display(full_path.display())
@@ -904,7 +931,7 @@ impl FileSystem for DiskFileSystem {
             // not wasting cycles.
             let compare = content
                 .streaming_compare(&full_path)
-                .concurrency_limited(&inner.semaphore)
+                .concurrency_limited(&inner.read_semaphore)
                 .instrument(tracing::info_span!(
                     "read file before write",
                     name = display(full_path.display())
@@ -972,7 +999,7 @@ impl FileSystem for DiskFileSystem {
                         }
                         Ok::<(), io::Error>(())
                     })
-                    .concurrency_limited(&inner.semaphore)
+                    .concurrency_limited(&inner.write_semaphore)
                     .instrument(tracing::info_span!(
                         "write file",
                         name = display(full_path.display())
@@ -984,7 +1011,7 @@ impl FileSystem for DiskFileSystem {
                     retry_blocking(full_path.clone().into_owned(), |path| {
                         std::fs::remove_file(path)
                     })
-                    .concurrency_limited(&inner.semaphore)
+                    .concurrency_limited(&inner.write_semaphore)
                     .instrument(tracing::info_span!(
                         "remove file",
                         name = display(full_path.display())
@@ -1049,7 +1076,7 @@ impl FileSystem for DiskFileSystem {
             let old_content = match retry_blocking(full_path.clone().into_owned(), |path| {
                 std::fs::read_link(path)
             })
-            .concurrency_limited(&inner.semaphore)
+            .concurrency_limited(&inner.read_semaphore)
             .instrument(tracing::info_span!(
                 "read symlink before write",
                 name = display(full_path.display())
@@ -1100,6 +1127,26 @@ impl FileSystem for DiskFileSystem {
                         PathBuf::from(unix_to_sys(target).as_ref())
                     };
                     let full_path = full_path.into_owned();
+
+                    if old_content.is_some() {
+                        // Remove existing symlink before creating a new one. At least on Unix,
+                        // symlink(2) fails with EEXIST if the link already exists instead of
+                        // overwriting it
+                        retry_blocking(full_path.clone(), |path| std::fs::remove_file(path))
+                            .concurrency_limited(&inner.write_semaphore)
+                            .await
+                            .or_else(|err| {
+                                if err.kind() == ErrorKind::NotFound {
+                                    Ok(())
+                                } else {
+                                    Err(err)
+                                }
+                            })
+                            .with_context(|| {
+                                anyhow!("removing existing symlink {} failed", full_path.display())
+                            })?;
+                    }
+
                     retry_blocking(target_path, move |target_path| {
                         let _span = tracing::info_span!(
                             "write symlink",
@@ -1131,7 +1178,7 @@ impl FileSystem for DiskFileSystem {
                     retry_blocking(full_path.clone().into_owned(), |path| {
                         std::fs::remove_file(path)
                     })
-                    .concurrency_limited(&inner.semaphore)
+                    .concurrency_limited(&inner.write_semaphore)
                     .await
                     .or_else(|err| {
                         if err.kind() == ErrorKind::NotFound {
@@ -1166,7 +1213,7 @@ impl FileSystem for DiskFileSystem {
 
         let _lock = self.inner.lock_path(&full_path).await;
         let meta = retry_blocking(full_path.clone(), |path| std::fs::metadata(path))
-            .concurrency_limited(&self.inner.semaphore)
+            .concurrency_limited(&self.inner.read_semaphore)
             .instrument(tracing::info_span!(
                 "read metadata",
                 name = display(full_path.display())
@@ -1418,30 +1465,27 @@ impl FileSystemPath {
         ))
     }
 
-    /// Similar to [FileSystemPath::join], but returns an Option that will be
-    /// None when the joined path would leave the filesystem root.
+    /// Similar to [FileSystemPath::join], but returns an [`Option`] that will be [`None`] when the
+    /// joined path would leave the filesystem root.
     #[allow(clippy::needless_borrow)] // for windows build
-    pub fn try_join(&self, path: &str) -> Result<Option<FileSystemPath>> {
+    pub fn try_join(&self, path: &str) -> Option<FileSystemPath> {
         // TODO(PACK-3279): Remove this once we do not produce invalid paths at the first place.
         #[cfg(target_os = "windows")]
         let path = path.replace('\\', "/");
 
-        if let Some(path) = join_path(&self.path, &path) {
-            Ok(Some(Self::new_normalized(self.fs, path.into())))
-        } else {
-            Ok(None)
-        }
+        join_path(&self.path, &path).map(|p| Self::new_normalized(self.fs, RcStr::from(p)))
     }
 
-    /// Similar to [FileSystemPath::join], but returns an Option that will be
-    /// None when the joined path would leave the current path.
-    pub fn try_join_inside(&self, path: &str) -> Result<Option<FileSystemPath>> {
-        if let Some(path) = join_path(&self.path, path)
-            && path.starts_with(&*self.path)
+    /// Similar to [FileSystemPath::try_join], but returns [`None`] when the new path would leave
+    /// the current path (not just the filesystem root). This is useful for preventing access
+    /// outside of a directory.
+    pub fn try_join_inside(&self, path: &str) -> Option<FileSystemPath> {
+        if let Some(p) = join_path(&self.path, path)
+            && p.starts_with(&*self.path)
         {
-            return Ok(Some(Self::new_normalized(self.fs, path.into())));
+            return Some(Self::new_normalized(self.fs, RcStr::from(p)));
         }
-        Ok(None)
+        None
     }
 
     /// DETERMINISM: Result is in random order. Either sort result or do not depend
@@ -1658,13 +1702,26 @@ pub struct RealPathResult {
 
 /// Errors that can occur when resolving a path with symlinks.
 /// Many of these can be transient conditions that might happen when package managers are running.
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize, NonLocalValue, TraceRawVcs)]
+#[derive(
+    Debug,
+    Clone,
+    Hash,
+    Eq,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    NonLocalValue,
+    TraceRawVcs,
+    Encode,
+    Decode,
+)]
 pub enum RealPathResultError {
     TooManySymlinks,
     CycleDetected,
     Invalid,
     NotFound,
 }
+
 impl RealPathResultError {
     /// Formats the error message
     pub fn as_error_message(&self, orig: &FileSystemPath, result: &RealPathResult) -> String {
@@ -1746,12 +1803,6 @@ impl From<File> for FileContent {
     }
 }
 
-impl From<File> for Vc<FileContent> {
-    fn from(file: File) -> Self {
-        FileContent::Content(file).cell()
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum FileComparison {
     Create,
@@ -1827,7 +1878,16 @@ impl FileContent {
 }
 
 bitflags! {
-  #[derive(Default, Serialize, Deserialize, TraceRawVcs, NonLocalValue)]
+  #[derive(
+    Default,
+    Serialize,
+    Deserialize,
+    TraceRawVcs,
+    NonLocalValue,
+    DeterministicHash,
+    Encode,
+    Decode,
+  )]
   pub struct LinkType: u8 {
       const DIRECTORY = 0b00000001;
       const ABSOLUTE = 0b00000010;
@@ -1901,7 +1961,7 @@ impl File {
     }
 
     /// Returns a Read/AsyncRead/Stream/Iterator to access the File's contents.
-    pub fn read(&self) -> RopeReader {
+    pub fn read(&self) -> RopeReader<'_> {
         self.content.read()
     }
 }
@@ -2037,6 +2097,7 @@ pub struct FileMeta {
     // len: u64,
     permissions: Permissions,
     #[serde(with = "mime_option_serde")]
+    #[bincode(with = "turbo_bincode::mime_option")]
     #[turbo_tasks(trace_ignore)]
     content_type: Option<Mime>,
 }
@@ -2305,7 +2366,19 @@ pub enum FileLinesContent {
     NotFound,
 }
 
-#[derive(Hash, Clone, Debug, PartialEq, Eq, TraceRawVcs, Serialize, Deserialize, NonLocalValue)]
+#[derive(
+    Hash,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    TraceRawVcs,
+    Serialize,
+    Deserialize,
+    NonLocalValue,
+    Encode,
+    Decode,
+)]
 pub enum RawDirectoryEntry {
     File,
     Directory,
@@ -2314,7 +2387,19 @@ pub enum RawDirectoryEntry {
     Other,
 }
 
-#[derive(Hash, Clone, Debug, PartialEq, Eq, TraceRawVcs, Serialize, Deserialize, NonLocalValue)]
+#[derive(
+    Hash,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    TraceRawVcs,
+    Serialize,
+    Deserialize,
+    NonLocalValue,
+    Encode,
+    Decode,
+)]
 pub enum DirectoryEntry {
     File(FileSystemPath),
     Directory(FileSystemPath),
@@ -2850,7 +2935,114 @@ mod tests {
         .unwrap();
     }
 
-    // Test helpers for denied_path tests
+    #[cfg(test)]
+    mod symlink_tests {
+        use std::{
+            fs::{File, create_dir_all, read_to_string},
+            io::Write,
+        };
+
+        use turbo_rcstr::{RcStr, rcstr};
+        use turbo_tasks::{ResolvedVc, apply_effects};
+        use turbo_tasks_backend::{BackendOptions, TurboTasksBackend, noop_backing_storage};
+
+        use crate::{DiskFileSystem, FileSystem, FileSystemPath, LinkContent, LinkType};
+
+        #[turbo_tasks::function(operation)]
+        async fn test_write_link_effect(
+            fs: ResolvedVc<DiskFileSystem>,
+            path: FileSystemPath,
+            target: RcStr,
+        ) -> anyhow::Result<()> {
+            let write_file = |f| {
+                fs.write_link(
+                    f,
+                    LinkContent::Link {
+                        target: format!("{target}/data.txt").into(),
+                        link_type: LinkType::empty(),
+                    }
+                    .cell(),
+                )
+            };
+            // Write it twice (same content)
+            write_file(path.join("symlink-file")?).await?;
+            write_file(path.join("symlink-file")?).await?;
+
+            let write_dir = |f| {
+                fs.write_link(
+                    f,
+                    LinkContent::Link {
+                        target: target.clone(),
+                        link_type: LinkType::DIRECTORY,
+                    }
+                    .cell(),
+                )
+            };
+            // Write it twice (same content)
+            write_dir(path.join("symlink-dir")?).await?;
+            write_dir(path.join("symlink-dir")?).await?;
+
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_write_link() {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path().to_owned();
+
+            create_dir_all(path.join("subdir-a")).unwrap();
+            File::create_new(path.join("subdir-a/data.txt"))
+                .unwrap()
+                .write_all(b"foo")
+                .unwrap();
+            create_dir_all(path.join("subdir-b")).unwrap();
+            File::create_new(path.join("subdir-b/data.txt"))
+                .unwrap()
+                .write_all(b"bar")
+                .unwrap();
+            let root = path.to_str().unwrap().into();
+
+            let tt = turbo_tasks::TurboTasks::new(TurboTasksBackend::new(
+                BackendOptions::default(),
+                noop_backing_storage(),
+            ));
+
+            tt.run_once(async move {
+                let fs = DiskFileSystem::new(rcstr!("test"), root)
+                    .to_resolved()
+                    .await?;
+                let root_path = fs.root().owned().await?;
+
+                let write_result =
+                    test_write_link_effect(fs, root_path.clone(), rcstr!("subdir-a"));
+                write_result.read_strongly_consistent().await?;
+                apply_effects(write_result).await?;
+
+                assert_eq!(read_to_string(path.join("symlink-file")).unwrap(), "foo");
+                assert_eq!(
+                    read_to_string(path.join("symlink-dir/data.txt")).unwrap(),
+                    "foo"
+                );
+
+                // Write the same links again but with different targets
+                let write_result = test_write_link_effect(fs, root_path, rcstr!("subdir-b"));
+                write_result.read_strongly_consistent().await?;
+                apply_effects(write_result).await?;
+
+                assert_eq!(read_to_string(path.join("symlink-file")).unwrap(), "bar");
+                assert_eq!(
+                    read_to_string(path.join("symlink-dir/data.txt")).unwrap(),
+                    "bar"
+                );
+
+                anyhow::Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    // Tests helpers for denied_path tests
     #[cfg(test)]
     mod denied_path_tests {
         use std::{
