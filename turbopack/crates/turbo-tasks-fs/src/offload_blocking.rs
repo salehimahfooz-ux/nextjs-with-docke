@@ -1,23 +1,16 @@
 use std::{
     io::{self, ErrorKind},
-    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, LazyLock},
-    time::Duration,
 };
 
 use parking_lot::Mutex;
-use tokio::{
-    sync::{
-        mpsc::{Sender, channel},
-        oneshot,
-    },
-    time::timeout,
+use tokio::sync::{
+    mpsc::{Sender, channel},
+    oneshot,
 };
 
 const MAX_RETRY_ATTEMPTS: usize = 10;
 const MAX_BATCH_SIZE: usize = 16;
-const MIN_BATCH_SIZE: usize = 2;
-const BATCH_WAIT_DURATION_MS: u64 = 100;
 
 type Job = Box<dyn FnOnce() + Send + Sync>;
 
@@ -44,29 +37,21 @@ fn get_batcher_sender() -> Sender<Job> {
     *guard = Some(tx);
 
     BATCHER_RUNTIME.spawn(async move {
-        let mut batch: Vec<Job> = Vec::new();
+        let mut batch: Vec<Job> = Vec::with_capacity(MAX_BATCH_SIZE);
         loop {
-            if batch.len() < MIN_BATCH_SIZE {
-                let _ = timeout(Duration::from_millis(BATCH_WAIT_DURATION_MS), async {
-                    while batch.len() < MIN_BATCH_SIZE {
-                        let needed = MAX_BATCH_SIZE - batch.len();
-                        if rx.recv_many(&mut batch, needed).await == 0 {
-                            break;
-                        }
-                    }
-                })
-                .await;
+            let count = rx.recv_many(&mut batch, MAX_BATCH_SIZE).await;
+            if count == 0 {
+                break;
             }
 
-            let current_batch = std::mem::replace(&mut batch, Vec::new());
+            let current_batch = std::mem::replace(&mut batch, Vec::with_capacity(MAX_BATCH_SIZE));
             // Use tokio::task::spawn_blocking instead of turbo_tasks::spawn_blocking
             // because we are in a background task without turbo-tasks context.
-            let _ = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 for job in current_batch {
-                    let _ = catch_unwind(AssertUnwindSafe(job));
+                    job();
                 }
-            })
-            .await;
+            });
         }
     });
 
@@ -91,16 +76,7 @@ where
         let arg_cloned = arg.clone();
 
         let job = Box::new(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| func(&arg_cloned)));
-            let result = result.map_err(|e| {
-                if let Some(s) = e.downcast_ref::<&str>() {
-                    s.to_string()
-                } else if let Some(s) = e.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "unknown panic".to_string()
-                }
-            });
+            let result = func(&arg_cloned);
             let _ = tx.send(result);
         });
 
@@ -110,13 +86,12 @@ where
             .expect("Batcher channel closed");
 
         match rx.await {
-            Ok(Ok(Ok(r))) => return Ok(r),
-            Ok(Ok(Err(err))) => {
+            Ok(Ok(r)) => return Ok(r),
+            Ok(Err(err)) => {
                 if attempt >= MAX_RETRY_ATTEMPTS || !can_retry(&err) {
                     return Err(err);
                 }
             }
-            Ok(Err(msg)) => panic!("{}", msg),
             Err(_) => {
                 // The batcher task might have been dropped (e.g. because the runtime it was spawned
                 // on shut down). We can just retry in this case.
