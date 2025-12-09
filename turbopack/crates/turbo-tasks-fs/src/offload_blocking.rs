@@ -44,7 +44,7 @@ fn get_batcher_sender() -> Sender<Job> {
     *guard = Some(tx);
 
     BATCHER_RUNTIME.spawn(async move {
-        let mut batch: Vec<Job> = Vec::with_capacity(MAX_BATCH_SIZE);
+        let mut batch: Vec<Job> = Vec::new();
         loop {
             if batch.len() < MIN_BATCH_SIZE {
                 let _ = timeout(Duration::from_millis(BATCH_WAIT_DURATION_MS), async {
