@@ -42,6 +42,7 @@ import { createEmptyCacheNode } from '../../app-router'
 import { hasInterceptionRouteInCurrentTree } from './has-interception-route-in-current-tree'
 import { handleSegmentMismatch } from '../handle-segment-mismatch'
 import { refreshInactiveParallelSegments } from '../refetch-inactive-parallel-segments'
+import { cleanInterceptedRoutesFromTree } from './clean-intercepted-routes-from-tree'
 import {
   normalizeFlightData,
   prepareFlightRouterStateForRequest,
@@ -350,10 +351,17 @@ export function serverActionReducer(
         }
 
         // Given the path can only have two items the items are only the router state and rsc for the root.
+        // When there's a redirect, we need to clean intercepted routes from the current tree
+        // before applying the patch. This ensures that modal/intercepted route content is properly
+        // removed when redirecting away from an intercepted route.
+        const treeToApplyPatchTo = redirectHref
+          ? cleanInterceptedRoutesFromTree(currentTree)
+          : currentTree
+
         const newTree = applyRouterStatePatchToTree(
           // TODO-APP: remove ''
           [''],
-          currentTree,
+          treeToApplyPatchTo,
           treePatch,
           redirectHref ? redirectHref : state.canonicalUrl
         )
