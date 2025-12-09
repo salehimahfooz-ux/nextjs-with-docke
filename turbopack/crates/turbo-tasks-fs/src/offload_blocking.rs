@@ -16,8 +16,8 @@ use tokio::{
 
 const MAX_RETRY_ATTEMPTS: usize = 10;
 const MAX_BATCH_SIZE: usize = 16;
-const MIN_BATCH_SIZE: usize = 4;
-const BATCH_WAIT_DURATION_MS: u64 = 10;
+const MIN_BATCH_SIZE: usize = 2;
+const BATCH_WAIT_DURATION_MS: u64 = 100;
 
 type Job = Box<dyn FnOnce() + Send + Sync>;
 
@@ -46,9 +46,6 @@ fn get_batcher_sender() -> Sender<Job> {
     BATCHER_RUNTIME.spawn(async move {
         let mut batch: Vec<Job> = Vec::with_capacity(MAX_BATCH_SIZE);
         loop {
-            if rx.recv_many(&mut batch, MAX_BATCH_SIZE).await == 0 {
-                break;
-            }
             if batch.len() < MIN_BATCH_SIZE {
                 let _ = timeout(Duration::from_millis(BATCH_WAIT_DURATION_MS), async {
                     while batch.len() < MIN_BATCH_SIZE {
