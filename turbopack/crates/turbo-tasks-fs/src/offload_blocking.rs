@@ -17,7 +17,7 @@ use tokio::{
 const MAX_RETRY_ATTEMPTS: usize = 10;
 const MAX_BATCH_SIZE: usize = 16;
 const MIN_BATCH_SIZE: usize = 4;
-const BATCH_WAIT_DURATION_MS: u64 = 100;
+const BATCH_WAIT_DURATION_MS: u64 = 10;
 
 type Job = Box<dyn FnOnce() + Send + Sync>;
 
