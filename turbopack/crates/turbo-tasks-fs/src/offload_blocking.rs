@@ -58,7 +58,7 @@ fn get_batcher_sender() -> Sender<Job> {
                 .await;
             }
 
-            let current_batch = std::mem::replace(&mut batch, Vec::with_capacity(MAX_BATCH_SIZE));
+            let current_batch = std::mem::replace(&mut batch, Vec::new());
             // Use tokio::task::spawn_blocking instead of turbo_tasks::spawn_blocking
             // because we are in a background task without turbo-tasks context.
             let _ = tokio::task::spawn_blocking(move || {
