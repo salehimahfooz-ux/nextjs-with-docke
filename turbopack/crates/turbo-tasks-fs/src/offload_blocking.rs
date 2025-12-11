@@ -4,14 +4,17 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::sync::{
-    mpsc::{Sender, channel},
-    oneshot,
+use tokio::{
+    sync::{
+        mpsc::{Sender, channel},
+        oneshot,
+    },
+    time::sleep,
 };
 
 const MAX_RETRY_ATTEMPTS: usize = 10;
 const MAX_BATCH_SIZE: usize = 16;
-const RETRY_DELAY_MS: u64 = 100;
+const RETRY_DELAY_STEP_MS: u64 = 100;
 
 type Job = Box<dyn FnOnce() + Send + Sync>;
 
@@ -71,26 +74,7 @@ where
 
     loop {
         let (tx, rx) = oneshot::channel();
-        let func = func.clone();
-        let arg_cloned = arg.clone();
-
-        let job = Box::new(move || {
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                let result = func(&arg_cloned);
-                match &result {
-                    Err(err) if attempt < MAX_RETRY_ATTEMPTS && can_retry(err) => {
-                        std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
-                        continue;
-                    }
-                    _ => {
-                        let _ = tx.send(result);
-                        return;
-                    }
-                }
-            }
-        });
+        let job = create_job(func.clone(), arg.clone(), tx, 1);
 
         get_batcher_sender()
             .send(job)
@@ -106,6 +90,37 @@ where
             }
         }
     }
+}
+
+fn create_job<T, R, F>(
+    func: Arc<F>,
+    arg: Arc<T>,
+    tx: oneshot::Sender<io::Result<R>>,
+    attempt: usize,
+) -> Job
+where
+    T: Send + Sync + 'static,
+    F: Fn(&T) -> io::Result<R> + Send + Sync + 'static,
+    R: Send + 'static,
+{
+    Box::new(move || {
+        let result = func(&arg);
+        match result {
+            Err(err) if attempt < MAX_RETRY_ATTEMPTS && can_retry(&err) => {
+                BATCHER_RUNTIME.spawn(async move {
+                    sleep(std::time::Duration::from_millis(
+                        (attempt as u64) * RETRY_DELAY_STEP_MS,
+                    ))
+                    .await;
+                    let job = create_job(func, arg, tx, attempt + 1);
+                    let _ = get_batcher_sender().send(job).await;
+                });
+            }
+            _ => {
+                let _ = tx.send(result);
+            }
+        }
+    })
 }
 
 fn can_retry(err: &io::Error) -> bool {
