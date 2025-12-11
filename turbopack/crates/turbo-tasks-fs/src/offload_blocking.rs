@@ -11,6 +11,7 @@ use tokio::sync::{
 
 const MAX_RETRY_ATTEMPTS: usize = 10;
 const MAX_BATCH_SIZE: usize = 16;
+const RETRY_DELAY_MS: u64 = 100;
 
 type Job = Box<dyn FnOnce() + Send + Sync>;
 
@@ -67,17 +68,28 @@ where
 {
     let arg: Arc<T> = Arc::new(input.into());
     let func = Arc::new(func);
-    let mut attempt = 0;
 
     loop {
-        attempt += 1;
         let (tx, rx) = oneshot::channel();
         let func = func.clone();
         let arg_cloned = arg.clone();
 
         let job = Box::new(move || {
-            let result = func(&arg_cloned);
-            let _ = tx.send(result);
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                let result = func(&arg_cloned);
+                match &result {
+                    Err(err) if attempt < MAX_RETRY_ATTEMPTS && can_retry(err) => {
+                        std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+                        continue;
+                    }
+                    _ => {
+                        let _ = tx.send(result);
+                        return;
+                    }
+                }
+            }
         });
 
         get_batcher_sender()
@@ -86,12 +98,7 @@ where
             .expect("Batcher channel closed");
 
         match rx.await {
-            Ok(Ok(r)) => return Ok(r),
-            Ok(Err(err)) => {
-                if attempt >= MAX_RETRY_ATTEMPTS || !can_retry(&err) {
-                    return Err(err);
-                }
-            }
+            Ok(r) => return r,
             Err(_) => {
                 // The batcher task might have been dropped (e.g. because the runtime it was spawned
                 // on shut down). We can just retry in this case.
