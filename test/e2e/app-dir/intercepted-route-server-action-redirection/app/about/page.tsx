@@ -2,7 +2,7 @@ import { redirect } from 'next/navigation'
 
 async function submitAction() {
   'use server'
-  redirect('/')
+  redirect('/contact')
 }
 
 export default function AboutPage() {

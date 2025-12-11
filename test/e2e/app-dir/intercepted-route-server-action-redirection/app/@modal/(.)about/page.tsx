@@ -3,7 +3,7 @@ import Link from 'next/link'
 
 async function submitAction() {
   'use server'
-  redirect('/')
+  redirect('/contact')
 }
 
 export default function AboutModal() {
