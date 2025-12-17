@@ -2,6 +2,7 @@ import type {
   CacheNodeSeedData,
   FlightRouterState,
   FlightSegmentPath,
+  Segment,
 } from '../../../shared/lib/app-router-types'
 import type {
   ChildSegmentMap,
@@ -12,6 +13,7 @@ import type {
   LoadingModuleData,
 } from '../../../shared/lib/app-router-types'
 import {
+  PAGE_SEGMENT_KEY,
   DEFAULT_SEGMENT_KEY,
   NOT_FOUND_SEGMENT_KEY,
 } from '../../../shared/lib/segment'
@@ -30,6 +32,13 @@ import {
   convertServerPatchToFullTree,
   type NavigationSeed,
 } from '../segment-cache/navigation'
+import {
+  type RouteTree,
+  type RefreshState,
+  convertRootFlightRouterStateToRouteTree,
+} from '../segment-cache/cache'
+import type { NormalizedSearch } from '../segment-cache/cache-key'
+import { getRenderedSearchFromVaryPath } from '../segment-cache/vary-path'
 
 // This is yet another tree type that is used to track pending promises that
 // need to be fulfilled once the dynamic data is received. The terminal nodes of
@@ -51,7 +60,7 @@ export type NavigationTask = {
   // The URL that should be used to fetch the dynamic data. This is only set
   // when the segment cannot be refetched from the current route, because it's
   // part of a "default" parallel slot that was reused during a navigation.
-  refreshUrl: string | null
+  refreshState: RefreshState | null
   children: Map<string, NavigationTask> | null
 }
 
@@ -99,7 +108,7 @@ const noop = () => {}
 
 export function createInitialCacheNodeForHydration(
   navigatedAt: number,
-  initialTree: FlightRouterState,
+  initialTree: RouteTree,
   seedData: CacheNodeSeedData | null,
   seedHead: HeadData
 ): CacheNode {
@@ -175,9 +184,10 @@ export function createInitialCacheNodeForHydration(
 export function startPPRNavigation(
   navigatedAt: number,
   oldUrl: URL,
+  oldRenderedSearch: string,
   oldCacheNode: CacheNode | null,
   oldRouterState: FlightRouterState,
-  newRouterState: FlightRouterState,
+  newRouteTree: RouteTree,
   freshness: FreshnessPolicy,
   seedData: CacheNodeSeedData | null,
   seedHead: HeadData | null,
@@ -189,13 +199,17 @@ export function startPPRNavigation(
 ): NavigationTask | null {
   const didFindRootLayout = false
   const parentNeedsDynamicRequest = false
-  const parentRefreshUrl = null
+  const parentRefreshState = null
+  const oldRootRefreshState: RefreshState = {
+    canonicalUrl: createHrefFromUrl(oldUrl),
+    renderedSearch: oldRenderedSearch as NormalizedSearch,
+  }
   return updateCacheNodeOnNavigation(
     navigatedAt,
     oldUrl,
     oldCacheNode !== null ? oldCacheNode : undefined,
     oldRouterState,
-    newRouterState,
+    newRouteTree,
     freshness,
     didFindRootLayout,
     seedData,
@@ -207,7 +221,8 @@ export function startPPRNavigation(
     null,
     null,
     parentNeedsDynamicRequest,
-    parentRefreshUrl,
+    oldRootRefreshState,
+    parentRefreshState,
     accumulation
   )
 }
@@ -217,7 +232,7 @@ function updateCacheNodeOnNavigation(
   oldUrl: URL,
   oldCacheNode: CacheNode | void,
   oldRouterState: FlightRouterState,
-  newRouterState: FlightRouterState,
+  newRouteTree: RouteTree,
   freshness: FreshnessPolicy,
   didFindRootLayout: boolean,
   seedData: CacheNodeSeedData | null,
@@ -229,12 +244,13 @@ function updateCacheNodeOnNavigation(
   parentSegmentPath: FlightSegmentPath | null,
   parentParallelRouteKey: string | null,
   parentNeedsDynamicRequest: boolean,
-  parentRefreshUrl: string | null,
+  oldRootRefreshState: RefreshState,
+  parentRefreshState: RefreshState | null,
   accumulation: NavigationRequestAccumulation
 ): NavigationTask | null {
   // Check if this segment matches the one in the previous route.
   const oldSegment = oldRouterState[0]
-  const newSegment = newRouterState[0]
+  const newSegment = createSegmentFromRouteTree(newRouteTree)
   if (!matchSegment(newSegment, oldSegment)) {
     // This segment does not match the previous route. We're now entering the
     // new part of the target route. Switch to the "create" path.
@@ -261,7 +277,7 @@ function updateCacheNodeOnNavigation(
       // unchanged. We also only need to compare the subtree that is not
       // shared. In the common case, this branch is skipped completely.
       (!didFindRootLayout &&
-        isNavigatingToNewRootLayout(oldRouterState, newRouterState)) ||
+        isNavigatingToNewRootLayout(oldRouterState, newRouteTree)) ||
       // The global Not Found route (app/global-not-found.tsx) is a special
       // case, because it acts like a root layout, but in the router tree, it
       // is rendered in the same position as app/layout.tsx.
@@ -284,7 +300,7 @@ function updateCacheNodeOnNavigation(
     }
     return createCacheNodeOnNavigation(
       navigatedAt,
-      newRouterState,
+      newRouteTree,
       oldCacheNode,
       freshness,
       seedData,
@@ -310,7 +326,7 @@ function updateCacheNodeOnNavigation(
       : // NOTE: The root segment is intentionally omitted from the segment path
         []
 
-  const newRouterStateChildren = newRouterState[1]
+  const newSlots = newRouteTree.slots
   const oldRouterStateChildren = oldRouterState[1]
   const seedDataChildren = seedData !== null ? seedData[1] : null
   const prefetchDataChildren = prefetchData !== null ? prefetchData[1] : null
@@ -318,8 +334,7 @@ function updateCacheNodeOnNavigation(
   // We're currently traversing the part of the tree that was also part of
   // the previous route. If we discover a root layout, then we don't need to
   // trigger an MPA navigation.
-  const isRootLayout = newRouterState[4] === true
-  const childDidFindRootLayout = didFindRootLayout || isRootLayout
+  const childDidFindRootLayout = didFindRootLayout || newRouteTree.isRootLayout
 
   const oldParallelRoutes =
     oldCacheNode !== undefined ? oldCacheNode.parallelRoutes : undefined
@@ -364,7 +379,7 @@ function updateCacheNodeOnNavigation(
   // check if there any any children, which is why I'm doing it here. We
   // should probably encode an empty children set as `null` though. Either
   // way, we should update all the checks to be consistent.
-  const isLeafSegment = Object.keys(newRouterStateChildren).length === 0
+  const isLeafSegment = newSlots === null
 
   // Get the data for this segment. Since it was part of the previous route,
   // usually we just clone the data from the old CacheNode. However, during a
@@ -441,20 +456,20 @@ function updateCacheNodeOnNavigation(
   // current route; it may have been reused from an older route. If so,
   // we need to fetch its data from the old route's URL rather than current
   // route's URL. Keep track of this as we traverse the tree.
-  const href = newRouterState[2]
-  const refreshUrl =
-    typeof href === 'string' && newRouterState[3] === 'refresh'
+  const maybeRefreshState = newRouteTree.refreshState
+  const refreshState =
+    maybeRefreshState !== undefined && maybeRefreshState !== null
       ? // This segment is not present in the current route. Track its
         // refresh URL as we continue traversing the tree.
-        href
+        maybeRefreshState
       : // Inherit the refresh URL from the parent.
-        parentRefreshUrl
+        parentRefreshState
 
   // If this segment itself needs to fetch new data from the server, then by
   // definition it is being refreshed. Track its refresh URL so we know which
   // URL to request the data from.
-  if (needsDynamicRequest && refreshUrl !== null) {
-    accumulateRefreshUrl(accumulation, refreshUrl)
+  if (needsDynamicRequest && refreshState !== null) {
+    accumulateRefreshUrl(accumulation, refreshState)
   }
 
   // As we diff the trees, we may sometimes modify (copy-on-write, not mutate)
@@ -488,144 +503,153 @@ function updateCacheNodeOnNavigation(
     [parallelRouteKey: string]: FlightRouterState
   } = {}
 
-  for (let parallelRouteKey in newRouterStateChildren) {
-    let newRouterStateChild: FlightRouterState =
-      newRouterStateChildren[parallelRouteKey]
-    const oldRouterStateChild: FlightRouterState | void =
-      oldRouterStateChildren[parallelRouteKey]
-    if (oldRouterStateChild === undefined) {
-      // This should never happen, but if it does, it suggests a malformed
-      // server response. Trigger a full-page navigation.
-      return null
-    }
-    const oldSegmentMapChild =
-      oldParallelRoutes !== undefined
-        ? oldParallelRoutes.get(parallelRouteKey)
-        : undefined
+  if (newSlots !== null) {
+    for (let parallelRouteKey in newSlots) {
+      let newRouteTreeChild: RouteTree = newSlots[parallelRouteKey]
+      const oldRouterStateChild: FlightRouterState | void =
+        oldRouterStateChildren[parallelRouteKey]
+      if (oldRouterStateChild === undefined) {
+        // This should never happen, but if it does, it suggests a malformed
+        // server response. Trigger a full-page navigation.
+        return null
+      }
+      const oldSegmentMapChild =
+        oldParallelRoutes !== undefined
+          ? oldParallelRoutes.get(parallelRouteKey)
+          : undefined
 
-    let seedDataChild: CacheNodeSeedData | void | null =
-      seedDataChildren !== null ? seedDataChildren[parallelRouteKey] : null
-    let prefetchDataChild: CacheNodeSeedData | void | null =
-      prefetchDataChildren !== null
-        ? prefetchDataChildren[parallelRouteKey]
-        : null
+      let seedDataChild: CacheNodeSeedData | void | null =
+        seedDataChildren !== null ? seedDataChildren[parallelRouteKey] : null
+      let prefetchDataChild: CacheNodeSeedData | void | null =
+        prefetchDataChildren !== null
+          ? prefetchDataChildren[parallelRouteKey]
+          : null
 
-    let newSegmentChild = newRouterStateChild[0]
-    let seedHeadChild = seedHead
-    let prefetchHeadChild = prefetchHead
-    let isPrefetchHeadPartialChild = isPrefetchHeadPartial
-    if (
-      // Skip this branch during a history traversal. We restore the tree that
-      // was stashed in the history entry as-is.
-      freshness !== FreshnessPolicy.HistoryTraversal &&
-      newSegmentChild === DEFAULT_SEGMENT_KEY
-    ) {
-      // This is a "default" segment. These are never sent by the server during
-      // a soft navigation; instead, the client reuses whatever segment was
-      // already active in that slot on the previous route.
-      newRouterStateChild = reuseActiveSegmentInDefaultSlot(
+      let newSegmentChild = createSegmentFromRouteTree(newRouteTreeChild)
+      let seedHeadChild = seedHead
+      let prefetchHeadChild = prefetchHead
+      let isPrefetchHeadPartialChild = isPrefetchHeadPartial
+      if (
+        // Skip this branch during a history traversal. We restore the tree that
+        // was stashed in the history entry as-is.
+        freshness !== FreshnessPolicy.HistoryTraversal &&
+        newSegmentChild === DEFAULT_SEGMENT_KEY
+      ) {
+        // This is a "default" segment. These are never sent by the server during
+        // a soft navigation; instead, the client reuses whatever segment was
+        // already active in that slot on the previous route.
+        newRouteTreeChild = reuseActiveSegmentInDefaultSlot(
+          oldRootRefreshState,
+          oldRouterStateChild
+        )
+        newSegmentChild = createSegmentFromRouteTree(newRouteTreeChild)
+
+        // Since we're switching to a different route tree, these are no
+        // longer valid, because they correspond to the outer tree.
+        seedDataChild = null
+        seedHeadChild = null
+        prefetchDataChild = null
+        prefetchHeadChild = null
+        isPrefetchHeadPartialChild = false
+      }
+
+      const newSegmentKeyChild = createRouterCacheKey(newSegmentChild)
+      const oldCacheNodeChild =
+        oldSegmentMapChild !== undefined
+          ? oldSegmentMapChild.get(newSegmentKeyChild)
+          : undefined
+
+      const taskChild = updateCacheNodeOnNavigation(
+        navigatedAt,
         oldUrl,
-        oldRouterStateChild
+        oldCacheNodeChild,
+        oldRouterStateChild,
+        newRouteTreeChild,
+        freshness,
+        childDidFindRootLayout,
+        seedDataChild ?? null,
+        seedHeadChild,
+        prefetchDataChild ?? null,
+        prefetchHeadChild,
+        isPrefetchHeadPartialChild,
+        isSamePageNavigation,
+        segmentPath,
+        parallelRouteKey,
+        parentNeedsDynamicRequest || needsDynamicRequest,
+        oldRootRefreshState,
+        refreshState,
+        accumulation
       )
-      newSegmentChild = newRouterStateChild[0]
 
-      // Since we're switching to a different route tree, these are no
-      // longer valid, because they correspond to the outer tree.
-      seedDataChild = null
-      seedHeadChild = null
-      prefetchDataChild = null
-      prefetchHeadChild = null
-      isPrefetchHeadPartialChild = false
-    }
+      if (taskChild === null) {
+        // One of the child tasks discovered a change to the root layout.
+        // Immediately unwind from this recursive traversal. This will trigger a
+        // full-page navigation.
+        return null
+      }
 
-    const newSegmentKeyChild = createRouterCacheKey(newSegmentChild)
-    const oldCacheNodeChild =
-      oldSegmentMapChild !== undefined
-        ? oldSegmentMapChild.get(newSegmentKeyChild)
-        : undefined
+      // Recursively propagate up the child tasks.
+      if (taskChildren === null) {
+        taskChildren = new Map()
+      }
+      taskChildren.set(parallelRouteKey, taskChild)
+      const newCacheNodeChild = taskChild.node
+      if (newCacheNodeChild !== null) {
+        const newSegmentMapChild: ChildSegmentMap = new Map(
+          shouldDropSiblingCaches ? undefined : oldSegmentMapChild
+        )
+        newSegmentMapChild.set(newSegmentKeyChild, newCacheNodeChild)
+        newParallelRoutes.set(parallelRouteKey, newSegmentMapChild)
+      }
 
-    const taskChild = updateCacheNodeOnNavigation(
-      navigatedAt,
-      oldUrl,
-      oldCacheNodeChild,
-      oldRouterStateChild,
-      newRouterStateChild,
-      freshness,
-      childDidFindRootLayout,
-      seedDataChild ?? null,
-      seedHeadChild,
-      prefetchDataChild ?? null,
-      prefetchHeadChild,
-      isPrefetchHeadPartialChild,
-      isSamePageNavigation,
-      segmentPath,
-      parallelRouteKey,
-      parentNeedsDynamicRequest || needsDynamicRequest,
-      refreshUrl,
-      accumulation
-    )
+      // The child tree's route state may be different from the prefetched
+      // route sent by the server. We need to clone it as we traverse back up
+      // the tree.
+      const taskChildRoute = taskChild.route
+      patchedRouterStateChildren[parallelRouteKey] = taskChildRoute
 
-    if (taskChild === null) {
-      // One of the child tasks discovered a change to the root layout.
-      // Immediately unwind from this recursive traversal. This will trigger a
-      // full-page navigation.
-      return null
-    }
-
-    // Recursively propagate up the child tasks.
-    if (taskChildren === null) {
-      taskChildren = new Map()
-    }
-    taskChildren.set(parallelRouteKey, taskChild)
-    const newCacheNodeChild = taskChild.node
-    if (newCacheNodeChild !== null) {
-      const newSegmentMapChild: ChildSegmentMap = new Map(
-        shouldDropSiblingCaches ? undefined : oldSegmentMapChild
-      )
-      newSegmentMapChild.set(newSegmentKeyChild, newCacheNodeChild)
-      newParallelRoutes.set(parallelRouteKey, newSegmentMapChild)
-    }
-
-    // The child tree's route state may be different from the prefetched
-    // route sent by the server. We need to clone it as we traverse back up
-    // the tree.
-    const taskChildRoute = taskChild.route
-    patchedRouterStateChildren[parallelRouteKey] = taskChildRoute
-
-    const dynamicRequestTreeChild = taskChild.dynamicRequestTree
-    if (dynamicRequestTreeChild !== null) {
-      // Something in the child tree is dynamic.
-      childNeedsDynamicRequest = true
-      dynamicRequestTreeChildren[parallelRouteKey] = dynamicRequestTreeChild
-    } else {
-      dynamicRequestTreeChildren[parallelRouteKey] = taskChildRoute
+      const dynamicRequestTreeChild = taskChild.dynamicRequestTree
+      if (dynamicRequestTreeChild !== null) {
+        // Something in the child tree is dynamic.
+        childNeedsDynamicRequest = true
+        dynamicRequestTreeChildren[parallelRouteKey] = dynamicRequestTreeChild
+      } else {
+        dynamicRequestTreeChildren[parallelRouteKey] = taskChildRoute
+      }
     }
   }
+
+  const newFlightRouterState: FlightRouterState = [
+    createSegmentFromRouteTree(newRouteTree),
+    patchedRouterStateChildren,
+    refreshState !== null
+      ? [refreshState.canonicalUrl, refreshState.renderedSearch]
+      : null,
+    null,
+    newRouteTree.isRootLayout,
+  ]
 
   return {
     status: needsDynamicRequest
       ? NavigationTaskStatus.Pending
       : NavigationTaskStatus.Fulfilled,
-    route: patchRouterStateWithNewChildren(
-      newRouterState,
-      patchedRouterStateChildren
-    ),
+    route: newFlightRouterState,
     node: newCacheNode,
     dynamicRequestTree: createDynamicRequestTree(
-      newRouterState,
+      newFlightRouterState,
       dynamicRequestTreeChildren,
       needsDynamicRequest,
       childNeedsDynamicRequest,
       parentNeedsDynamicRequest
     ),
-    refreshUrl,
+    refreshState,
     children: taskChildren,
   }
 }
 
 function createCacheNodeOnNavigation(
   navigatedAt: number,
-  newRouterState: FlightRouterState,
+  newRouteTree: RouteTree,
   oldCacheNode: CacheNode | void,
   freshness: FreshnessPolicy,
   seedData: CacheNodeSeedData | null,
@@ -648,14 +672,14 @@ function createCacheNodeOnNavigation(
   // one, too. However there are some places where the behavior intentionally
   // diverges, which is why we keep them separate.
 
-  const newSegment = newRouterState[0]
+  const newSegment = createSegmentFromRouteTree(newRouteTree)
   const segmentPath =
     parentParallelRouteKey !== null && parentSegmentPath !== null
       ? parentSegmentPath.concat([parentParallelRouteKey, newSegment])
       : // NOTE: The root segment is intentionally omitted from the segment path
         []
 
-  const newRouterStateChildren = newRouterState[1]
+  const newSlots = newRouteTree.slots
   const prefetchDataChildren = prefetchData !== null ? prefetchData[1] : null
   const seedDataChildren = seedData !== null ? seedData[1] : null
   const oldParallelRoutes =
@@ -729,7 +753,7 @@ function createCacheNodeOnNavigation(
   const newParallelRoutes = new Map(
     shouldDropSiblingCaches ? undefined : oldParallelRoutes
   )
-  const isLeafSegment = Object.keys(newRouterStateChildren).length === 0
+  const isLeafSegment = newSlots === null
 
   if (isLeafSegment) {
     // The segment path of every leaf segment (i.e. page) is collected into
@@ -842,80 +866,86 @@ function createCacheNodeOnNavigation(
     [parallelRouteKey: string]: FlightRouterState
   } = {}
 
-  for (let parallelRouteKey in newRouterStateChildren) {
-    const newRouterStateChild: FlightRouterState =
-      newRouterStateChildren[parallelRouteKey]
-    const oldSegmentMapChild =
-      oldParallelRoutes !== undefined
-        ? oldParallelRoutes.get(parallelRouteKey)
-        : undefined
-    const seedDataChild: CacheNodeSeedData | void | null =
-      seedDataChildren !== null ? seedDataChildren[parallelRouteKey] : null
-    const prefetchDataChild: CacheNodeSeedData | void | null =
-      prefetchDataChildren !== null
-        ? prefetchDataChildren[parallelRouteKey]
-        : null
+  if (newSlots !== null) {
+    for (let parallelRouteKey in newSlots) {
+      const newRouteTreeChild: RouteTree = newSlots[parallelRouteKey]
+      const oldSegmentMapChild =
+        oldParallelRoutes !== undefined
+          ? oldParallelRoutes.get(parallelRouteKey)
+          : undefined
+      const seedDataChild: CacheNodeSeedData | void | null =
+        seedDataChildren !== null ? seedDataChildren[parallelRouteKey] : null
+      const prefetchDataChild: CacheNodeSeedData | void | null =
+        prefetchDataChildren !== null
+          ? prefetchDataChildren[parallelRouteKey]
+          : null
 
-    const newSegmentChild = newRouterStateChild[0]
-    const newSegmentKeyChild = createRouterCacheKey(newSegmentChild)
+      const newSegmentChild = createSegmentFromRouteTree(newRouteTreeChild)
+      const newSegmentKeyChild = createRouterCacheKey(newSegmentChild)
 
-    const oldCacheNodeChild =
-      oldSegmentMapChild !== undefined
-        ? oldSegmentMapChild.get(newSegmentKeyChild)
-        : undefined
+      const oldCacheNodeChild =
+        oldSegmentMapChild !== undefined
+          ? oldSegmentMapChild.get(newSegmentKeyChild)
+          : undefined
 
-    const taskChild = createCacheNodeOnNavigation(
-      navigatedAt,
-      newRouterStateChild,
-      oldCacheNodeChild,
-      freshness,
-      seedDataChild ?? null,
-      seedHead,
-      prefetchDataChild ?? null,
-      prefetchHead,
-      isPrefetchHeadPartial,
-      segmentPath,
-      parallelRouteKey,
-      parentNeedsDynamicRequest || needsDynamicRequest,
-      accumulation
-    )
-
-    if (taskChildren === null) {
-      taskChildren = new Map()
-    }
-    taskChildren.set(parallelRouteKey, taskChild)
-    const newCacheNodeChild = taskChild.node
-    if (newCacheNodeChild !== null) {
-      const newSegmentMapChild: ChildSegmentMap = new Map(
-        shouldDropSiblingCaches ? undefined : oldSegmentMapChild
+      const taskChild = createCacheNodeOnNavigation(
+        navigatedAt,
+        newRouteTreeChild,
+        oldCacheNodeChild,
+        freshness,
+        seedDataChild ?? null,
+        seedHead,
+        prefetchDataChild ?? null,
+        prefetchHead,
+        isPrefetchHeadPartial,
+        segmentPath,
+        parallelRouteKey,
+        parentNeedsDynamicRequest || needsDynamicRequest,
+        accumulation
       )
-      newSegmentMapChild.set(newSegmentKeyChild, newCacheNodeChild)
-      newParallelRoutes.set(parallelRouteKey, newSegmentMapChild)
-    }
 
-    const taskChildRoute = taskChild.route
-    patchedRouterStateChildren[parallelRouteKey] = taskChildRoute
+      if (taskChildren === null) {
+        taskChildren = new Map()
+      }
+      taskChildren.set(parallelRouteKey, taskChild)
+      const newCacheNodeChild = taskChild.node
+      if (newCacheNodeChild !== null) {
+        const newSegmentMapChild: ChildSegmentMap = new Map(
+          shouldDropSiblingCaches ? undefined : oldSegmentMapChild
+        )
+        newSegmentMapChild.set(newSegmentKeyChild, newCacheNodeChild)
+        newParallelRoutes.set(parallelRouteKey, newSegmentMapChild)
+      }
 
-    const dynamicRequestTreeChild = taskChild.dynamicRequestTree
-    if (dynamicRequestTreeChild !== null) {
-      childNeedsDynamicRequest = true
-      dynamicRequestTreeChildren[parallelRouteKey] = dynamicRequestTreeChild
-    } else {
-      dynamicRequestTreeChildren[parallelRouteKey] = taskChildRoute
+      const taskChildRoute = taskChild.route
+      patchedRouterStateChildren[parallelRouteKey] = taskChildRoute
+
+      const dynamicRequestTreeChild = taskChild.dynamicRequestTree
+      if (dynamicRequestTreeChild !== null) {
+        childNeedsDynamicRequest = true
+        dynamicRequestTreeChildren[parallelRouteKey] = dynamicRequestTreeChild
+      } else {
+        dynamicRequestTreeChildren[parallelRouteKey] = taskChildRoute
+      }
     }
   }
+
+  const newFlightRouterState: FlightRouterState = [
+    newSegment,
+    patchedRouterStateChildren,
+    null,
+    null,
+    newRouteTree.isRootLayout,
+  ]
 
   return {
     status: needsDynamicRequest
       ? NavigationTaskStatus.Pending
       : NavigationTaskStatus.Fulfilled,
-    route: patchRouterStateWithNewChildren(
-      newRouterState,
-      patchedRouterStateChildren
-    ),
+    route: newFlightRouterState,
     node: newCacheNode,
     dynamicRequestTree: createDynamicRequestTree(
-      newRouterState,
+      newFlightRouterState,
       dynamicRequestTreeChildren,
       needsDynamicRequest,
       childNeedsDynamicRequest,
@@ -923,9 +953,38 @@ function createCacheNodeOnNavigation(
     ),
     // This route is not part of the current tree, so there's no reason to
     // track the refresh URL.
-    refreshUrl: null,
+    refreshState: null,
     children: taskChildren,
   }
+}
+
+function createSegmentFromRouteTree(newRouteTree: RouteTree): Segment {
+  if (newRouteTree.isPage) {
+    // In a dynamic server response, the server embeds the search params into
+    // the segment key, but in a static one it's omitted. The client handles
+    // this inconsistency by adding the search params back right at the end.
+    //
+    // TODO: The only thing this is used for is to create a cache key for
+    // ChildSegmentMap. But we already track the `renderedSearch` everywhere as
+    // part of the varyPath. The plan is get rid of ChildSegmentMap and
+    // store the page data in a CacheMap using the varyPath, like we do
+    // for prefetches. Then we can remove it from the segment key.
+    //
+    // As an incremental step, we can grab the search params from the varyPath.
+    const renderedSearch = getRenderedSearchFromVaryPath(newRouteTree.varyPath)
+    if (renderedSearch === null) {
+      return PAGE_SEGMENT_KEY
+    }
+    // This is based on equivalent logic in addSearchParamsIfPageSegment, used
+    // on the server.
+    const stringifiedQuery = JSON.stringify(
+      Object.fromEntries(new URLSearchParams(renderedSearch))
+    )
+    return stringifiedQuery !== '{}'
+      ? PAGE_SEGMENT_KEY + '?' + stringifiedQuery
+      : PAGE_SEGMENT_KEY
+  }
+  return newRouteTree.segment
 }
 
 function patchRouterStateWithNewChildren(
@@ -986,7 +1045,7 @@ function createDynamicRequestTree(
 
 function accumulateRefreshUrl(
   accumulation: NavigationRequestAccumulation,
-  refreshUrl: string
+  refreshState: RefreshState
 ) {
   // This is a refresh navigation, and we're inside a "default" slot that's
   // not part of the current route; it was reused from an older route. In
@@ -998,6 +1057,7 @@ function accumulateRefreshUrl(
   // we don't do it immediately here is so we can deduplicate multiple
   // instances of the same URL into a single request. See
   // listenForDynamicRequest for more details.
+  const refreshUrl = refreshState.canonicalUrl
   const separateRefreshUrls = accumulation.separateRefreshUrls
   if (separateRefreshUrls === null) {
     accumulation.separateRefreshUrls = new Set([refreshUrl])
@@ -1007,37 +1067,42 @@ function accumulateRefreshUrl(
 }
 
 function reuseActiveSegmentInDefaultSlot(
-  oldUrl: URL,
+  oldRootRefreshState: RefreshState,
   oldRouterState: FlightRouterState
-): FlightRouterState {
+): RouteTree {
   // This is a "default" segment. These are never sent by the server during a
   // soft navigation; instead, the client reuses whatever segment was already
   // active in that slot on the previous route. This means if we later need to
   // refresh the segment, it will have to be refetched from the previous route's
   // URL. We store it in the Flight Router State.
-  //
-  // TODO: We also mark the segment with a "refresh" marker but I think we can
-  // get rid of that eventually by making sure we only add URLs to page segments
-  // that are reused. Then the presence of the URL alone is enough.
-  let reusedRouterState
 
-  const oldRefreshMarker = oldRouterState[3]
-  if (oldRefreshMarker === 'refresh') {
+  let reusedUrl: string
+  let reusedRenderedSearch: NormalizedSearch
+  const oldRefreshState = oldRouterState[2]
+  if (oldRefreshState !== undefined && oldRefreshState !== null) {
     // This segment was already reused from an even older route. Keep its
-    // existing URL and refresh marker.
-    reusedRouterState = oldRouterState
+    // existing URL and refresh state.
+    reusedUrl = oldRefreshState[0]
+    reusedRenderedSearch = oldRefreshState[1] as NormalizedSearch
   } else {
-    // This segment was not previously reused, and it's not on the new route.
-    // So it must have been delivered in the old route.
-    reusedRouterState = patchRouterStateWithNewChildren(
-      oldRouterState,
-      oldRouterState[1]
-    )
-    reusedRouterState[2] = createHrefFromUrl(oldUrl)
-    reusedRouterState[3] = 'refresh'
+    // Since this route didn't already have a refresh state, it must have been
+    // reachable from the root of the old route. So we use the refresh state
+    // that represents the old route.
+    reusedUrl = oldRootRefreshState.canonicalUrl
+    reusedRenderedSearch = oldRootRefreshState.renderedSearch
   }
 
-  return reusedRouterState
+  const acc = { metadataVaryPath: null }
+  const reusedRouteTree = convertRootFlightRouterStateToRouteTree(
+    oldRouterState,
+    reusedRenderedSearch,
+    acc
+  )
+  reusedRouteTree.refreshState = {
+    canonicalUrl: reusedUrl,
+    renderedSearch: reusedRenderedSearch,
+  }
+  return reusedRouteTree
 }
 
 function reuseDynamicCacheNode(
@@ -1452,7 +1517,7 @@ async function fetchMissingDynamicData(
     )
     const didReceiveUnknownParallelRoute = writeDynamicDataIntoNavigationTask(
       task,
-      seed.tree,
+      seed.flightRouterState,
       seed.data,
       seed.head,
       result.debugInfo
@@ -1631,7 +1696,7 @@ function abortRemainingPendingTasks(
     //
     // When this happens, we treat this the same as a refresh(). The entire
     // tree will be re-rendered from the root.
-    if (task.refreshUrl === null) {
+    if (task.refreshState === null) {
       // Trigger a "soft" refresh. Essentially the same as calling `refresh()`
       // in a Server Action.
       exitStatus = NavigationTaskExitStatus.SoftRetry

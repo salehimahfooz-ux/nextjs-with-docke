@@ -277,3 +277,12 @@ export function clonePageVaryPathWithNewSearchParams(
   }
   return clonedVaryPath as PageVaryPath
 }
+
+export function getRenderedSearchFromVaryPath(
+  varyPath: PageVaryPath
+): NormalizedSearch | null {
+  const searchParams = varyPath.parent.value
+  return typeof searchParams === 'string'
+    ? (searchParams as NormalizedSearch)
+    : null
+}
