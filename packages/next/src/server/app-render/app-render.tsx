@@ -1724,7 +1724,6 @@ function App<T>({
     <HeadManagerContext.Provider
       value={{
         appDir: true,
-        nonce,
       }}
     >
       <ImageConfigContext.Provider value={images ?? imageConfigDefault}>
